@@ -709,9 +709,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         if not is_mega_moe_experts_ready(self.experts):
             raise RuntimeError(
                 "moe_a2a_backend=megamoe needs MegaMoE expert weights on this "
-                "model: on SM100 load a checkpoint with MXFP4 or NVFP4 routed "
-                "experts; on SM90 load a block-FP8 checkpoint with a DeepGEMM "
-                "that ships fp8_mega_moe."
+                "model: SM100 supports block-FP8, MXFP4 and NVFP4 routed experts; "
+                "SM90 requires block-FP8 and DeepGEMM with fp8_mega_moe."
             )
 
         num_tokens = hidden_states.shape[0]

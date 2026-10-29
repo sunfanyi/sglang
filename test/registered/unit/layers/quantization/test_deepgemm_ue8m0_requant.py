@@ -16,6 +16,7 @@ from sglang.srt.layers.quantization import fp8 as fp8_quant
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8 import (
     CompressedTensorsW8A8Fp8,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
 
 BLOCK_SIZE = [128, 128]
@@ -186,6 +187,7 @@ class TestDeepGemmUE8M0Requant(CustomTestCase):
             return True
 
         with (
+            get_context().override_server_args(model_path="dummy", device="cpu"),
             patch.multiple(
                 fp8_quant,
                 _is_cpu=False,

@@ -55,6 +55,8 @@ def _use_amd_flydsl_mega_moe() -> bool:
 def _mega_moe_mma_type(experts) -> str:
     if experts._mega_moe_nvfp4:
         return "nvfp4xnvfp4"
+    if experts.w13_weight.dtype == torch.float8_e4m3fn:
+        return "fp8xfp8"
     # Per layer: a draft may differ from the target (draft_model_build_scope).
     return "mxf4xmxf4" if experts._mega_moe_w4a4 else "fp8xfp4"
 
@@ -186,13 +188,13 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
 
 
 def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
-    # DeepGEMM's in-kernel shared expert takes FP8 weights on SM100 fp8xfp4 only.
+    # DeepGEMM's in-kernel shared expert takes FP8 weights and FP8 activations.
     return (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_FUSE_SHARED_EXPERTS.get()
         and get_moe_a2a_backend().is_megamoe()
         and getattr(moe.experts, "_mega_moe_weights_built", False)
         and is_sm100_supported()
-        and _mega_moe_mma_type(moe.experts) == "fp8xfp4"
+        and _mega_moe_mma_type(moe.experts) in ("fp8xfp4", "fp8xfp8")
         and moe.shared_experts_is_fp8
         and moe.shared_experts_weight_block_size == [128, 128]
     )
@@ -521,6 +523,13 @@ def build_mega_moe_experts_weights(experts) -> None:
     w2 = experts.w2_weight.data
     w2_sf_fp32 = experts.w2_weight_scale_inv.data
 
+    # M2N uses its own buffer layout and shape constraints.
+    if not use_afd:
+        hidden = w13.shape[-1] * (1 if w13.dtype == torch.float8_e4m3fn else 2)
+        check_mega_moe_shapes(
+            hidden=hidden, intermediate=w13.shape[1] // 2, mma_type=mma_type
+        )
+
     fp8_scale_group_size = 128
     if w13.dtype == torch.float8_e4m3fn:
         w13_sf, w2_sf = w13_sf_fp32, w2_sf_fp32
@@ -542,9 +551,6 @@ def build_mega_moe_experts_weights(experts) -> None:
     else:
         num_groups, n1, half_k1 = w13.shape
         k1 = half_k1 * 2
-        # M2N uses its own buffer layout and shape constraints.
-        if not use_afd:
-            check_mega_moe_shapes(hidden=k1, intermediate=n1 // 2, mma_type=mma_type)
         _, n2, half_k2 = w2.shape
         k2 = half_k2 * 2
 

@@ -1416,6 +1416,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 moe_a2a_backend.is_deepep()
                 or moe_a2a_backend.is_mooncake()
                 or moe_a2a_backend.is_nixl()
+                or (moe_a2a_backend.is_megamoe() and get_platform().is_sm100)
             ):
                 return False
             from sglang.srt.layers import deep_gemm_wrapper
@@ -2170,6 +2171,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 return
 
             if not self.is_fp4_expert:
+                if get_moe_a2a_backend().is_megamoe() and not will_use_deepgemm:
+                    raise ValueError(
+                        "SM100 block-FP8 MegaMoE requires DeepGEMM to be enabled "
+                        "and --moe-runner-backend auto or deep_gemm. Its prefill "
+                        "fallback shares the interleaved UE8M0 weights."
+                    )
                 weight_block_size = self.quant_config.weight_block_size
                 for weight, weight_scale in (
                     (layer.w13_weight, layer.w13_weight_scale_inv),
@@ -2184,7 +2191,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         weight_shape=weight.shape[-2:],
                     )
 
-                if requires_afd_mega_moe_weights():
+                if (
+                    get_moe_a2a_backend().is_megamoe()
+                    or requires_afd_mega_moe_weights()
+                ):
                     from sglang.srt.layers.moe.mega_moe import (
                         build_mega_moe_experts_weights,
                     )

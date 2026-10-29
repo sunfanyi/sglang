@@ -428,6 +428,10 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         mega_moe._mega_moe_mma_type(target), expected_target
                     )
                     self.assertEqual(mega_moe._mega_moe_mma_type(draft), expected_draft)
+                    draft.w13_weight = torch.nn.Parameter(
+                        torch.empty(0, dtype=torch.float8_e4m3fn), requires_grad=False
+                    )
+                    self.assertEqual(mega_moe._mega_moe_mma_type(draft), "fp8xfp8")
 
     def test_draft_build_scope_restores_w4a4_on_exception(self):
         """A failed draft build must not leave the target on the draft's MMA type."""
@@ -468,13 +472,15 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 tp_rank=0,
             ),
         ):
-            return fused_moe_layer_module.FusedMoE(
+            layer = fused_moe_layer_module.FusedMoE(
                 num_experts=2,
                 hidden_size=4,
                 intermediate_size=8,
                 layer_id=0,
                 quant_method=method,
             )
+            layer.w13_weight = torch.nn.Parameter(torch.empty(0), requires_grad=False)
+            return layer
 
     def _get_test_buffer(self, group):
         with patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}):
