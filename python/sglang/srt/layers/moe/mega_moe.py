@@ -55,6 +55,8 @@ def _use_amd_flydsl_mega_moe() -> bool:
 def _mega_moe_mma_type(experts) -> str:
     if experts._mega_moe_nvfp4:
         return "nvfp4xnvfp4"
+    if experts.w13_weight.dtype == torch.float8_e4m3fn:
+        return "fp8xfp8"
     # Per layer: a draft may differ from the target (draft_model_build_scope).
     return "mxf4xmxf4" if experts._mega_moe_w4a4 else "fp8xfp4"
 
@@ -186,13 +188,13 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
 
 
 def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
-    # DeepGEMM's in-kernel shared expert takes FP8 weights on SM100 fp8xfp4 only.
+    # DeepGEMM's in-kernel shared expert takes FP8 weights and FP8 activations.
     return (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_FUSE_SHARED_EXPERTS.get()
         and get_moe_a2a_backend().is_megamoe()
         and getattr(moe.experts, "_mega_moe_weights_built", False)
         and is_sm100_supported()
-        and _mega_moe_mma_type(moe.experts) == "fp8xfp4"
+        and _mega_moe_mma_type(moe.experts) in ("fp8xfp4", "fp8xfp8")
         and moe.shared_experts_is_fp8
         and moe.shared_experts_weight_block_size == [128, 128]
     )
@@ -518,28 +520,42 @@ def build_mega_moe_experts_weights(experts) -> None:
     w2 = experts.w2_weight.data
     w2_sf_fp32 = experts.w2_weight_scale_inv.data
 
-    num_groups, n1, half_k1 = w13.shape
-    k1 = half_k1 * 2
-    check_mega_moe_shapes(hidden=k1, intermediate=n1 // 2, mma_type=mma_type)
-    _, n2, half_k2 = w2.shape
-    k2 = half_k2 * 2
+    hidden = w13.shape[-1] * (1 if w13.dtype == torch.float8_e4m3fn else 2)
+    check_mega_moe_shapes(
+        hidden=hidden, intermediate=w13.shape[1] // 2, mma_type=mma_type
+    )
 
-    w13_sf = transform_sf_into_required_layout(
-        w13_sf_fp32,
-        mn=n1,
-        k=k1,
-        recipe=(1, 32),
-        num_groups=num_groups,
-        disable_ue8m0_cast=False,
-    )
-    w2_sf = transform_sf_into_required_layout(
-        w2_sf_fp32,
-        mn=n2,
-        k=k2,
-        recipe=(1, 32),
-        num_groups=num_groups,
-        disable_ue8m0_cast=False,
-    )
+    if w13.dtype == torch.float8_e4m3fn:
+        w13_sf, w2_sf = w13_sf_fp32, w2_sf_fp32
+        if experts.quant_method.quant_config.weight_block_size != [128, 128] or any(
+            scale.dtype != torch.int32 for scale in (w13_sf, w2_sf)
+        ):
+            raise RuntimeError(
+                "MegaMoE FP8 requires 128x128 block weights "
+                "prepared with DeepGEMM UE8M0 scales"
+            )
+    else:
+        num_groups, n1, half_k1 = w13.shape
+        k1 = half_k1 * 2
+        _, n2, half_k2 = w2.shape
+        k2 = half_k2 * 2
+
+        w13_sf = transform_sf_into_required_layout(
+            w13_sf_fp32,
+            mn=n1,
+            k=k1,
+            recipe=(1, 32),
+            num_groups=num_groups,
+            disable_ue8m0_cast=False,
+        )
+        w2_sf = transform_sf_into_required_layout(
+            w2_sf_fp32,
+            mn=n2,
+            k=k2,
+            recipe=(1, 32),
+            num_groups=num_groups,
+            disable_ue8m0_cast=False,
+        )
 
     # Build the interleaved L1 weight + scale once; share the weight buffer
     # between `w13_weight.data` (normal deep-ep path) and `mega_l1_weights[0]`
@@ -550,8 +566,10 @@ def build_mega_moe_experts_weights(experts) -> None:
     w13_interleaved, w13_sf_interleaved = _interleave_mega_moe_l1_weights(
         (w13, w13_sf), mma_type
     )
-    w13_sf_utccp = _transpose_mega_moe_sf_for_utccp(w13_sf_interleaved)
-    w2_sf_utccp = _transpose_mega_moe_sf_for_utccp(w2_sf)
+    w13_sf_utccp = _transpose_mega_moe_sf_for_utccp(
+        _mega_moe_kernel_scale(w13, w13_sf_interleaved)
+    )
+    w2_sf_utccp = _transpose_mega_moe_sf_for_utccp(_mega_moe_kernel_scale(w2, w2_sf))
 
     experts.w13_weight.data = w13_interleaved
     experts.w13_weight_scale_inv.data = w13_sf_interleaved
@@ -563,6 +581,17 @@ def build_mega_moe_experts_weights(experts) -> None:
     experts.mega_l2_weights = (experts.w2_weight.data, w2_sf_utccp)
 
     experts._mega_moe_weights_built = True
+
+
+def _mega_moe_kernel_scale(weight: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
+    if weight.dtype != torch.float8_e4m3fn:
+        return sf
+    # Repeat each K128 exponent for four K32 groups without requantizing weights.
+    k = weight.shape[-1]
+    exponents = sf.contiguous().view(-1).view(torch.uint8).view(*sf.shape[:-1], -1)
+    exponents = exponents[..., : k // 128]
+    packed = exponents.repeat_interleave(4, dim=-1).view(torch.int32)
+    return packed.mT.contiguous().mT
 
 
 def build_mega_moe_shared_weights(

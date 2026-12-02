@@ -396,6 +396,28 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
 
         torch.testing.assert_close(actual, expected)
 
+    def test_block_fp8_kernel_scales_preserve_per_element_exponents(self):
+        """K32 kernel scales must represent the same values as K128 weights."""
+        for hidden in (128, 512, 640):
+            with self.subTest(hidden=hidden):
+                weight = torch.empty((2, 128, hidden), dtype=torch.float8_e4m3fn)
+                packed_columns = (hidden // 128 + 3) // 4
+                exponents = (
+                    (torch.arange(2 * 128 * packed_columns * 4) % 16 + 120)
+                    .to(torch.uint8)
+                    .reshape(2, 128, packed_columns * 4)
+                )
+                scales = exponents.view(torch.int32).mT.contiguous().mT
+
+                kernel_scales = mega_moe._mega_moe_kernel_scale(weight, scales)
+                kernel_exponents = kernel_scales.contiguous().view(torch.uint8)
+                columns = torch.arange(hidden)
+                torch.testing.assert_close(
+                    kernel_exponents[..., columns // 32],
+                    exponents[..., columns // 128],
+                )
+                self.assertEqual(kernel_scales.stride(-2), 1)
+
     def test_draft_layers_keep_their_own_w4a4_choice(self):
         """Draft MegaMoE layers must not follow the target's MMA type once built.
 
@@ -428,6 +450,10 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         mega_moe._mega_moe_mma_type(target), expected_target
                     )
                     self.assertEqual(mega_moe._mega_moe_mma_type(draft), expected_draft)
+                    draft.w13_weight = torch.nn.Parameter(
+                        torch.empty(0, dtype=torch.float8_e4m3fn), requires_grad=False
+                    )
+                    self.assertEqual(mega_moe._mega_moe_mma_type(draft), "fp8xfp8")
 
     def test_draft_build_scope_restores_w4a4_on_exception(self):
         """A failed draft build must not leave the target on the draft's MMA type."""
@@ -468,13 +494,15 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 tp_rank=0,
             ),
         ):
-            return fused_moe_layer_module.FusedMoE(
+            layer = fused_moe_layer_module.FusedMoE(
                 num_experts=2,
                 hidden_size=4,
                 intermediate_size=8,
                 layer_id=0,
                 quant_method=method,
             )
+            layer.w13_weight = torch.nn.Parameter(torch.empty(0), requires_grad=False)
+            return layer
 
     def _get_test_buffer(self, group):
         with patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}):
